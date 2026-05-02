@@ -21,12 +21,21 @@ class FMADataset:
             logger.info(f"Downloading {basename}...")
             urllib.request.urlretrieve(url, filename=f"{path}.tmp")
             os.rename(f"{path}.tmp", path)
-        return basename
+        return path
 
     @staticmethod
     def unzip(path:str) -> None:
+        extract_dir = os.path.dirname(path)
+        folder_name = os.path.basename(path).replace(".zip", "")
+        unzipped_folder_path = os.path.join(extract_dir, folder_name)
+        
+        if os.path.isdir(unzipped_folder_path):
+            logger.info(f"Skipping unzip, {unzipped_folder_path} already exists.")
+            return
+            
+        logger.info(f"Unpacking {path}...")
         with zipfile.ZipFile(path, "r") as zip_file:
-            zip_file.extractall(path)
+            zip_file.extractall(extract_dir)
 
     def __init__(self):
         logger.info(f"Downloading FMA datasets")
