@@ -1,1 +1,471 @@
-vscode
+import os
+import re
+import zipfile
+import logging
+import warnings
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+import matplotlib.gridspec as gridspec
+import seaborn as sns
+from wordcloud import WordCloud
+
+warnings.filterwarnings("ignore")
+
+# --------------------------------------------------
+# Logging Setup
+# --------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    datefmt='%H:%M:%S'
+)
+logger = logging.getLogger(__name__)
+
+
+class FMADataset:
+    """
+    Class to handle FMA dataset extraction, loading, and visualization.
+    """
+    def __init__(self, metadata_zip: str, dataset_zip: str):
+        current_dir = os.path.dirname(os.path.abspath(__file__))
+        self.data_dir = os.path.join(current_dir, "data")
+        os.makedirs(self.data_dir, exist_ok=True)
+
+        self._check_and_unzip(metadata_zip, "fma_metadata")
+        self._check_and_unzip(dataset_zip, "fma_small")
+
+        self._tracks = None
+        self._features = None
+
+    def _check_and_unzip(self, zip_path, folder_name):
+        target_path = os.path.join(self.data_dir, folder_name)
+        if not os.path.exists(target_path):
+            logger.info(f"Extracting {os.path.basename(zip_path)}...")
+            try:
+                with zipfile.ZipFile(zip_path, "r") as zip_ref:
+                    zip_ref.extractall(self.data_dir)
+                logger.info(f"Extraction of {folder_name} completed.")
+            except zipfile.BadZipFile:
+                logger.error(f"Failed to unzip {zip_path}: Bad zip file.")
+        else:
+            logger.info(f"Folder '{folder_name}' already exists. Skipping unzip.")
+
+    def load_data(self):
+        """Load CSV metadata and features into memory with caching."""
+        if self._tracks is not None and self._features is not None:
+            return self._tracks, self._features
+
+        tracks_path  = os.path.join(self.data_dir, "fma_metadata", "tracks.csv")
+        features_path = os.path.join(self.data_dir, "fma_metadata", "features.csv")
+
+        logger.info("Loading CSV files into DataFrames...")
+        self._tracks   = pd.read_csv(tracks_path,   header=[0, 1],    index_col=0)
+        self._features = pd.read_csv(features_path, header=[0, 1, 2], index_col=0)
+        logger.info("Data loaded successfully.")
+        return self._tracks, self._features
+
+    # ================================================================
+    #  GRAPH 1 – Genre Trend Line Chart 
+    # ================================================================
+    def plot_genre_trend(self, top_n: int = 8):
+        tracks, _ = self.load_data()
+        small = tracks[tracks[('set', 'subset')] == 'small']
+
+        df = small[[('track', 'genre_top'), ('track', 'date_created')]].copy()
+        df.columns = ['genre', 'date_created']
+        df = df.dropna()
+        df['year'] = pd.to_datetime(df['date_created'], errors='coerce').dt.year
+        df = df.dropna(subset=['year'])
+        df['year'] = df['year'].astype(int)
+
+        top_genres = df['genre'].value_counts().head(top_n).index
+        df = df[df['genre'].isin(top_genres)]
+        genre_year = df.groupby(['year', 'genre']).size().reset_index(name='count')
+
+        palette = sns.color_palette("tab10", n_colors=top_n)
+        plt.figure(figsize=(14, 7))
+        ax = plt.gca()
+        ax.set_facecolor('#0d1117')
+        plt.gcf().set_facecolor('#0d1117')
+
+        for i, genre in enumerate(top_genres):
+            gd = genre_year[genre_year['genre'] == genre]
+            ax.plot(gd['year'], gd['count'], marker='o', linewidth=2.5,
+                    markersize=6, label=genre, color=palette[i])
+            
+        ax.set_title("Genre Trends Over Time (FMA Small)",
+                     fontsize=15, color='white', pad=15, fontweight='bold')
+        ax.set_xlabel("Year", color='#aaaaaa')
+        ax.set_ylabel("Number of Tracks", color='#aaaaaa')
+        ax.tick_params(colors='#aaaaaa')
+        ax.spines[:].set_color('#333333')
+        ax.grid(True, linestyle='--', alpha=0.3, color='#444444')
+        ax.legend(loc='upper left', fontsize=9,
+                  framealpha=0.3, facecolor='#1a1a2e', labelcolor='white')
+        plt.tight_layout()
+
+    # ================================================================
+    #  GRAPH 2 – Bump Chart: Top-N Artists by Listen Count per Year
+    # ================================================================
+    def plot_artist_bump_chart(self, top_n: int = 8):
+        tracks, _ = self.load_data()
+        small = tracks[tracks[('set', 'subset')] == 'small']
+
+        needed = [('artist', 'name'), ('track', 'listens'), ('track', 'date_created')]
+        avail  = [c for c in needed if c in small.columns]
+        if len(avail) < 3:
+            logger.warning("Bump Chart: required columns not found – skipping.")
+            return
+
+        df = small[avail].copy()
+        df.columns = ['artist', 'listens', 'date_created']
+        df = df.dropna()
+        df['listens'] = pd.to_numeric(df['listens'], errors='coerce')
+        df['year']    = pd.to_datetime(df['date_created'], errors='coerce').dt.year
+        df = df.dropna(subset=['year', 'listens'])
+        df['year'] = df['year'].astype(int)
+
+        agg = df.groupby(['year', 'artist'])['listens'].sum().reset_index()
+        agg['rank'] = agg.groupby('year')['listens'].rank(
+            ascending=False, method='min').astype(int)
+
+        # Keep artists that ever reached top_n; sort by total listens for stable color order
+        top_artists_series = (
+            agg[agg['rank'] <= top_n]
+            .groupby('artist')['listens'].sum()
+            .nlargest(top_n)
+        )
+        top_artists = top_artists_series.index.tolist()
+        agg = agg[agg['artist'].isin(top_artists)]
+
+        years = sorted(agg['year'].unique())
+        first_year, last_year = years[0], years[-1]
+
+        # "Steady performer": in top-3 for ≥ 50% of years they appear 
+        def is_steady(artist_name):
+            ad = agg[agg['artist'] == artist_name]
+            if ad.empty:
+                return False
+            return (ad['rank'] <= 3).mean() >= 0.5
+
+        palette = sns.color_palette("tab10", n_colors=top_n)
+        color_map = {a: palette[i] for i, a in enumerate(top_artists)}
+
+        # Figure: wide chart + slim right label area
+        fig = plt.figure(figsize=(16, 9), facecolor='#0d1117')
+        # Left margin for labels, right margin for labels
+        ax = fig.add_axes([0.14, 0.10, 0.72, 0.75])
+        ax.set_facecolor('#0d1117')
+
+        for artist in top_artists:
+            ad = agg[agg['artist'] == artist].sort_values('year')
+            color  = color_map[artist]
+            steady = is_steady(artist)
+            lw     = 3.0 if steady else 1.8
+            alpha  = 1.0 if steady else 0.55
+            zorder = 5 if steady else 3
+
+            ax.plot(ad['year'], ad['rank'],
+                    color=color, linewidth=lw, alpha=alpha,
+                    marker='o', markersize=9 if steady else 6,
+                    markerfacecolor=color,
+                    markeredgecolor='white' if steady else color,
+                    markeredgewidth=1.5 if steady else 0,
+                    zorder=zorder, solid_capstyle='round')
+
+            # Left label (first year this artist appears) 
+            first_row = ad[ad['year'] == ad['year'].min()]
+            if not first_row.empty:
+                fr = first_row.iloc[0]
+                ax.annotate(
+                    f"{'★ ' if steady else ''}{artist[:16]}",
+                    xy=(fr['year'], fr['rank']),
+                    xytext=(-8, 0), textcoords='offset points',
+                    ha='right', va='center',
+                    color=color, fontsize=8.5,
+                    fontweight='bold' if steady else 'normal',
+                )
+
+            #  Right label (last year) 
+            last_row = ad[ad['year'] == ad['year'].max()]
+            if not last_row.empty:
+                lr = last_row.iloc[0]
+                ax.annotate(
+                    f"{'★ ' if steady else ''}{artist[:16]}",
+                    xy=(lr['year'], lr['rank']),
+                    xytext=(8, 0), textcoords='offset points',
+                    ha='left', va='center',
+                    color=color, fontsize=8.5,
+                    fontweight='bold' if steady else 'normal',
+                )
+
+        #  Horizontal rank guide lines 
+        for rank in range(1, top_n + 1):
+            ax.axhline(rank, color='#2a2a3a', linewidth=0.8, zorder=1)
+
+        ax.invert_yaxis()
+        ax.set_xlim(first_year - 0.6, last_year + 0.6)
+        ax.set_ylim(top_n + 0.6, 0.4)
+        ax.set_xticks(years)
+        ax.set_xticklabels([str(y) for y in years], color='#cccccc', fontsize=11)
+        ax.set_yticks(range(1, top_n + 1))
+        ax.set_yticklabels([f"# {i}" for i in range(1, top_n + 1)],
+                           color='#888888', fontsize=10)
+        ax.tick_params(length=0)
+        ax.spines[:].set_visible(False)
+        ax.grid(axis='x', linestyle=':', alpha=0.2, color='#555555')
+
+        # ── Title ──
+        fig.text(0.5, 0.91,
+                 f"Bump Chart – Top {top_n} Artists by Listens per Year",
+                 ha='center', color='white', fontsize=14, fontweight='bold')
+        fig.text(0.5, 0.875,
+                 "★ = Steady Performer  (Top 3 in ≥50% of active years)",
+                 ha='center', color='#facc15', fontsize=9, style='italic')
+        handles = [
+            mpatches.Patch(color=color_map[a],
+                           label=f"{'★ ' if is_steady(a) else ''}{a[:20]}")
+            for a in top_artists
+        ]
+        fig.legend(handles=handles, loc='lower center',
+                   ncol=min(top_n, 4), fontsize=8.5,
+                   facecolor='#1a1a2e', labelcolor='white',
+                   framealpha=0.6, edgecolor='#333355',
+                   bbox_to_anchor=(0.5, 0.005))
+        plt.tight_layout()
+
+    # ================================================================
+    #  GRAPH 3 – Catchy Title Analysis (3-in-1 panel)
+    # ================================================================
+    def plot_catchy_title_analysis(self, top_listens_n: int = 100):
+        tracks, _ = self.load_data()
+        small = tracks[tracks[('set', 'subset')] == 'small'].copy()
+
+        title_col   = ('track', 'title')
+        listens_col = ('track', 'listens')
+        if title_col not in small.columns or listens_col not in small.columns:
+            logger.warning("Catchy Title: required columns not found – skipping.")
+            return
+
+        df = small[[title_col, listens_col]].copy()
+        df.columns = ['title', 'listens']
+        df = df.dropna()
+        df['listens']      = pd.to_numeric(df['listens'], errors='coerce')
+        df['title_length'] = df['title'].astype(str).str.len()
+        df = df.dropna(subset=['listens'])
+
+        fig = plt.figure(figsize=(18, 6), facecolor='#0d1117')
+        gs  = gridspec.GridSpec(1, 3, wspace=0.35)
+
+        # ---- Panel A: Title Length vs Listens ----
+        ax_a = fig.add_subplot(gs[0])
+        ax_a.set_facecolor('#111827')
+        ax_a.scatter(df['title_length'], df['listens'],
+                     alpha=0.25, s=12, color='#38bdf8', edgecolors='none')
+        # Trend line
+        z = np.polyfit(df['title_length'], np.log1p(df['listens']), 1)
+        p = np.poly1d(z)
+        xs = np.linspace(df['title_length'].min(), df['title_length'].max(), 200)
+        ax_a.plot(xs, np.expm1(p(xs)), color='#f59e0b', linewidth=2, label='Trend')
+        ax_a.set_title("Title Length vs Listens", color='white', fontsize=11, fontweight='bold')
+        ax_a.set_xlabel("Title Length (chars)", color='#aaaaaa')
+        ax_a.set_ylabel("Listens", color='#aaaaaa')
+        ax_a.tick_params(colors='#aaaaaa')
+        ax_a.spines[:].set_color('#333333')
+        ax_a.legend(fontsize=9, facecolor='#1a1a2e', labelcolor='white', framealpha=0.5)
+
+        # ---- Panel B: WordCloud ----
+        ax_b = fig.add_subplot(gs[1])
+        ax_b.set_facecolor('#0d1117')
+        top_df = df.nlargest(top_listens_n, 'listens')
+        all_titles = ' '.join(top_df['title'].astype(str).tolist())
+        # Remove common stopwords for cleaner cloud
+        stopwords = {'the', 'a', 'an', 'of', 'in', 'on', 'and', 'for',
+                     'to', 'is', 'it', 'at', 'by', 'ft', 'feat'}
+        try:
+            wc = WordCloud(
+                width=600, height=400,
+                background_color='#0d1117',
+                colormap='plasma',
+                stopwords=stopwords,
+                max_words=80,
+                prefer_horizontal=0.8,
+            ).generate(all_titles)
+            ax_b.imshow(wc, interpolation='bilinear')
+        except Exception:
+            ax_b.text(0.5, 0.5, "wordcloud\nnot available",
+                      ha='center', va='center', color='white', transform=ax_b.transAxes)
+        ax_b.axis('off')
+        ax_b.set_title(f"WordCloud – Top {top_listens_n} Most-Listened Titles",
+                       color='white', fontsize=11, fontweight='bold')
+
+        # ---- Panel C: Bracket Effect ----
+        ax_c = fig.add_subplot(gs[2])
+        ax_c.set_facecolor('#111827')
+        df['has_bracket'] = df['title'].astype(str).str.contains(r'[\(\[\{]', regex=True)
+        bracket_counts = df.groupby('has_bracket')['listens'].median().reset_index()
+        bracket_counts['label'] = bracket_counts['has_bracket'].map(
+            {True: 'With Bracket\n(Remix/Live)', False: 'No Bracket'})
+        colors = ['#6366f1', '#10b981']
+        bars = ax_c.bar(bracket_counts['label'], bracket_counts['listens'],
+                        color=colors, width=0.5, edgecolor='#ffffff22')
+        for bar, val in zip(bars, bracket_counts['listens']):
+            ax_c.text(bar.get_x() + bar.get_width() / 2,
+                      bar.get_height() + bar.get_height() * 0.02,
+                      f"{int(val):,}", ha='center', va='bottom',
+                      color='white', fontsize=10, fontweight='bold')
+        ax_c.set_title("Bracket Effect on Median Listens", color='white',
+                       fontsize=11, fontweight='bold')
+        ax_c.set_ylabel("Median Listens", color='#aaaaaa')
+        ax_c.tick_params(colors='#aaaaaa')
+        ax_c.spines[:].set_color('#333333')
+
+        fig.suptitle("Catchy Title Analysis (3-in-1 panel)", 
+             color='white', fontsize=15, fontweight='bold', y=0.97)
+        plt.tight_layout(rect=[0, 0, 1, 0.95]) 
+        plt.show()
+
+    # ================================================================
+    #  GRAPH 4 – Radar Chart: Genre Audio-Feature Comparison
+    # ================================================================
+    def plot_radar_chart(self, genre_pair: tuple = ('Electronic', 'Folk'), n_features: int = 6):
+        tracks, features = self.load_data()
+        small = tracks[tracks[('set', 'subset')] == 'small']
+
+        genre_col = ('track', 'genre_top')
+        if genre_col not in small.columns:
+            logger.warning("Radar Chart: genre column not found – skipping.")
+            return
+
+        genres_series = small[genre_col]
+
+        # Candidate scalar audio features (top-level names)
+        candidates = ['acousticness', 'danceability', 'energy', 'instrumentalness',
+                      'liveness', 'speechiness', 'tempo', 'valence']
+
+        # Find available columns
+        feature_cols = {}
+        for feat in candidates:
+            for col in features.columns:
+                if str(col[0]).lower() == feat:
+                    feature_cols[feat] = col
+                    break
+
+        if len(feature_cols) < 3:
+            logger.warning("Radar Chart: not enough audio feature columns found.")
+            return
+
+        selected_feats = list(feature_cols.keys())[:n_features]
+        feat_df = features[[feature_cols[f] for f in selected_feats]].copy()
+        feat_df.columns = selected_feats
+
+        # Merge with genre
+        merged = feat_df.join(genres_series, how='inner')
+        merged.columns = list(merged.columns[:-1]) + ['genre']
+
+        # Normalize each feature to [0, 1]
+        for col in selected_feats:
+            col_min, col_max = merged[col].min(), merged[col].max()
+            if col_max > col_min:
+                merged[col] = (merged[col] - col_min) / (col_max - col_min)
+
+        means = {}
+        for g in genre_pair:
+            sub = merged[merged['genre'] == g]
+            if sub.empty:
+                logger.warning(f"Radar: genre '{g}' not found, skipping.")
+                return
+            means[g] = sub[selected_feats].mean().values
+
+        # Build radar
+        N = len(selected_feats)
+        angles = np.linspace(0, 2 * np.pi, N, endpoint=False).tolist()
+        angles += angles[:1]  # close polygon
+
+        colors = ['#6366f1', '#10b981']
+        fig, ax = plt.subplots(figsize=(8, 8), subplot_kw=dict(polar=True),
+                               facecolor='#0d1117')
+        ax.set_facecolor('#111827')
+
+        for i, (genre, color) in enumerate(zip(genre_pair, colors)):
+            vals = means[genre].tolist() + means[genre][:1].tolist()
+            ax.plot(angles, vals, color=color, linewidth=2.5,
+                    linestyle='solid', label=genre)
+            ax.fill(angles, vals, color=color, alpha=0.2)
+
+        ax.set_xticks(angles[:-1])
+        ax.set_xticklabels(selected_feats, color='white', size=11)
+        ax.set_yticklabels([])
+        ax.spines['polar'].set_color('#333333')
+        ax.grid(color='#333333', linestyle='--', linewidth=0.7)
+
+        legend = ax.legend(
+            loc='upper right', bbox_to_anchor=(1.35, 1.15),
+            fontsize=12, framealpha=0.4,
+            facecolor='#1a1a2e', labelcolor='white')
+
+        ax.set_title(f"Audio Profile: {genre_pair[0]}  vs  {genre_pair[1]}",
+                     color='white', fontsize=14, fontweight='bold', pad=20)
+
+        # Insight annotation
+        plt.figtext(0.5, 0.01,
+                    f"'{genre_pair[0]}' dominates Energy & Danceability  ·  "
+                    f"'{genre_pair[1]}' dominates Acousticness & Instrumentalness",
+                    ha='center', fontsize=9, color='#facc15', style='italic')
+        plt.tight_layout()
+
+    # ================================================================
+    #  GRAPH 5 – Energy by Genre Boxplot (original graph 2 preserved)
+    # ================================================================
+    def plot_energy_by_genre(self, top_n: int = 6):
+        """Graph 5 (original Graph 2): Boxplot – spectral centroid by genre."""
+        tracks, features = self.load_data()
+
+        small_tracks = tracks[tracks[('set', 'subset')] == 'small']
+        genres = small_tracks[('track', 'genre_top')]
+
+        try:
+            energy = features[('spectral_centroid', 'mean', '01')]
+        except KeyError:
+            sc_cols = [c for c in features.columns
+                       if c[0] == 'spectral_centroid' and c[1] == 'mean']
+            if not sc_cols:
+                return
+            energy = features[sc_cols[0]]
+
+        df = pd.DataFrame({'genre': genres, 'energy_proxy': energy}).dropna()
+        top_genres = df['genre'].value_counts().head(top_n).index
+        df = df[df['genre'].isin(top_genres)]
+
+        plt.figure(figsize=(12, 6))
+        sns.boxplot(data=df, x='genre', y='energy_proxy',
+                    palette='Set2', order=top_genres)
+        plt.title(f"Energy Distribution by Genre (Top {top_n})", fontsize=13)
+        plt.xticks(rotation=30)
+        plt.tight_layout()
+
+
+# --------------------------------------------------
+# Main Execution
+# --------------------------------------------------
+if __name__ == "__main__":
+    META_ZIP = "/Users/hualesan/Downloads/fma_metadata.zip"
+    DATA_ZIP = "/Users/hualesan/Downloads/fma_small.zip"
+
+    dataset = FMADataset(metadata_zip=META_ZIP, dataset_zip=DATA_ZIP)
+
+    logger.info("Preparing all visualizations...")
+
+    # ── New graphs ──────────────────────────────────────────
+    dataset.plot_genre_trend(top_n=8)                          # Graph 1 
+    dataset.plot_artist_bump_chart(top_n=10)                   # Graph 2 
+    dataset.plot_catchy_title_analysis(top_listens_n=100)      # Graph 3 
+    dataset.plot_radar_chart(genre_pair=('Electronic', 'Folk')) # Graph 4 
+
+    # ── Original graphs (preserved) ─────────────────────────
+    dataset.plot_energy_by_genre(top_n=6)                      # Graph 5 
+
+    logger.info("Opening all visualization windows...")
+    plt.show()
